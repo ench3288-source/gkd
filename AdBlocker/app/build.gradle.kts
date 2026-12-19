@@ -1,8 +1,28 @@
+import org.gradle.api.tasks.Sync
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
     id("org.jetbrains.kotlin.plugin.compose")
     id("com.google.devtools.ksp")
+}
+
+// Keep the readable top-level layout (MainActivity.kt, ui/, vpn/, accessibility/, rules/, database/)
+// while syncing cleanly into build/adblocker-src so AGP/KSP never scan build/ recursively.
+val syncedSourcesDir = layout.buildDirectory.dir("adblocker-src")
+
+val syncAdBlockerSources = tasks.register<Sync>("syncAdBlockerSources") {
+    from(projectDir) {
+        include(
+            "MainActivity.kt",
+            "ui/**/*.kt",
+            "vpn/**/*.kt",
+            "accessibility/**/*.kt",
+            "rules/**/*.kt",
+            "database/**/*.kt",
+        )
+    }
+    into(syncedSourcesDir)
 }
 
 android {
@@ -17,6 +37,29 @@ android {
         versionName = "1.0.0"
     }
 
+    val keystorePath = System.getenv("ADBLOCKER_KEYSTORE_FILE")
+    val hasReleaseSigning = !keystorePath.isNullOrBlank() && file(keystorePath).exists()
+
+    signingConfigs {
+        if (hasReleaseSigning) {
+            create("release") {
+                storeFile = file(keystorePath!!)
+                storePassword = System.getenv("ADBLOCKER_KEYSTORE_PASSWORD") ?: ""
+                keyAlias = System.getenv("ADBLOCKER_KEY_ALIAS") ?: ""
+                keyPassword = System.getenv("ADBLOCKER_KEY_PASSWORD") ?: ""
+            }
+        }
+    }
+
+    buildTypes {
+        release {
+            isMinifyEnabled = false
+            if (hasReleaseSigning) {
+                signingConfig = signingConfigs.getByName("release")
+            }
+        }
+    }
+
     buildFeatures {
         compose = true
     }
@@ -24,15 +67,7 @@ android {
     sourceSets {
         getByName("main") {
             java.setSrcDirs(listOf("src/main/java"))
-            kotlin.setSrcDirs(listOf("."))
-            kotlin.include(
-                "MainActivity.kt",
-                "ui/**/*.kt",
-                "vpn/**/*.kt",
-                "accessibility/**/*.kt",
-                "rules/**/*.kt",
-                "database/**/*.kt",
-            )
+            kotlin.setSrcDirs(listOf(syncedSourcesDir.get().asFile))
         }
     }
 
@@ -44,6 +79,10 @@ android {
     kotlinOptions {
         jvmTarget = "17"
     }
+}
+
+tasks.named("preBuild") {
+    dependsOn(syncAdBlockerSources)
 }
 
 dependencies {
