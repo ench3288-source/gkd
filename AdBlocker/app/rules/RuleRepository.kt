@@ -2,7 +2,6 @@ package com.adblocker.app.rules
 
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
-import java.util.concurrent.ConcurrentHashMap
 
 data class PresetRuleLibrary(
     val id: String,
@@ -15,18 +14,49 @@ data class RuleConflict(
     val domain: String,
     val whitelistRule: String,
     val blacklistRule: String,
+    val sourcePair: String,
 )
 
 data class RuleMatchDecision(
     val blocked: Boolean,
     val matchedRule: String?,
-    val source: String, // "whitelist" | "blacklist" | "subscription" | "upstream"
+    val source: String, // "user_whitelist" | "user_blacklist" | "subscription_whitelist" | "subscription_blacklist" | "upstream"
 )
 
+data class RuleCounts(
+    val userWhitelist: Int = 0,
+    val userBlacklist: Int = 0,
+    val subscriptionWhitelist: Int = 0,
+    val subscriptionBlacklist: Int = 0,
+) {
+    val total: Int get() = userWhitelist + userBlacklist + subscriptionWhitelist + subscriptionBlacklist
+}
+
 /**
- * Thread-safe DNS rule repository enforcing strict priority:
- * whitelist > user blacklist > subscription rules > forward to upstream.
+ * Immutable snapshot swapped atomically so DNS evaluation never observes partial
+ * updates or stale rules from deleted/replaced subscriptions.
+ *
+ * Strict priority order:
+ * user whitelist > user blacklist > subscription whitelist > subscription blacklist > upstream
  */
+private class RuleSnapshot(
+    val exactUserAllow: Set<String> = emptySet(),
+    val wildcardUserAllow: Set<String> = emptySet(),
+    val exactUserBlock: Set<String> = emptySet(),
+    val wildcardUserBlock: Set<String> = emptySet(),
+    val exactSubAllow: Set<String> = emptySet(),
+    val wildcardSubAllow: Set<String> = emptySet(),
+    val exactSubBlock: Set<String> = emptySet(),
+    val wildcardSubBlock: Set<String> = emptySet(),
+) {
+    val counts: RuleCounts = RuleCounts(
+        userWhitelist = exactUserAllow.size + wildcardUserAllow.size,
+        userBlacklist = exactUserBlock.size + wildcardUserBlock.size,
+        subscriptionWhitelist = exactSubAllow.size + wildcardSubAllow.size,
+        subscriptionBlacklist = exactSubBlock.size + wildcardSubBlock.size,
+    )
+}
+
 class RuleRepository {
     val presetLibraries: List<PresetRuleLibrary> = listOf(
         PresetRuleLibrary(
@@ -49,82 +79,171 @@ class RuleRepository {
         ),
     )
 
-    private val exactWhitelist = ConcurrentHashMap.newKeySet<String>()
-    private val wildcardWhitelist = ConcurrentHashMap.newKeySet<String>()
-    private val exactBlacklist = ConcurrentHashMap.newKeySet<String>()
-    private val wildcardBlacklist = ConcurrentHashMap.newKeySet<String>()
-    private val exactSubscription = ConcurrentHashMap.newKeySet<String>()
-    private val wildcardSubscription = ConcurrentHashMap.newKeySet<String>()
-
-    private val versionFlow = MutableStateFlow<String?>(null)
-    val activeVersion: StateFlow<String?> = versionFlow
+    @Volatile
+    private var snapshot: RuleSnapshot = RuleSnapshot()
 
     private val ruleCountFlow = MutableStateFlow(0)
     val activeRuleCount: StateFlow<Int> = ruleCountFlow
 
-    fun replaceUserLists(blacklist: List<String>, whitelist: List<String>) {
-        exactBlacklist.clear()
-        wildcardBlacklist.clear()
-        exactWhitelist.clear()
-        wildcardWhitelist.clear()
-        blacklist.forEach { addNormalized(it, exactBlacklist, wildcardBlacklist) }
-        whitelist.forEach { addNormalized(it, exactWhitelist, wildcardWhitelist) }
-        recomputeCount()
+    private val ruleCountsFlow = MutableStateFlow(RuleCounts())
+    val activeRuleCounts: StateFlow<RuleCounts> = ruleCountsFlow
+
+    private val loadedFromStorageFlow = MutableStateFlow(false)
+    val loadedFromStorage: StateFlow<Boolean> = loadedFromStorageFlow
+
+    /**
+     * Atomically replaces the entire in-memory rule snapshot from persisted Room data.
+     * User whitelist, user blacklist, subscription whitelist, and subscription blacklist
+     * are strictly separated so updating/removing one never contaminates another.
+     */
+    fun rebuildSnapshot(
+        userBlacklist: List<String>,
+        userWhitelist: List<String>,
+        subscriptionBlock: List<String>,
+        subscriptionAllow: List<String>,
+        markLoadedFromStorage: Boolean = true,
+    ) {
+        val exactUserAllow = HashSet<String>()
+        val wildcardUserAllow = HashSet<String>()
+        val exactUserBlock = HashSet<String>()
+        val wildcardUserBlock = HashSet<String>()
+        val exactSubAllow = HashSet<String>()
+        val wildcardSubAllow = HashSet<String>()
+        val exactSubBlock = HashSet<String>()
+        val wildcardSubBlock = HashSet<String>()
+
+        userWhitelist.forEach { addNormalized(it, exactUserAllow, wildcardUserAllow) }
+        userBlacklist.forEach { addNormalized(it, exactUserBlock, wildcardUserBlock) }
+        subscriptionAllow.forEach { addNormalized(it, exactSubAllow, wildcardSubAllow) }
+        subscriptionBlock.forEach { addNormalized(it, exactSubBlock, wildcardSubBlock) }
+
+        val next = RuleSnapshot(
+            exactUserAllow = exactUserAllow,
+            wildcardUserAllow = wildcardUserAllow,
+            exactUserBlock = exactUserBlock,
+            wildcardUserBlock = wildcardUserBlock,
+            exactSubAllow = exactSubAllow,
+            wildcardSubAllow = wildcardSubAllow,
+            exactSubBlock = exactSubBlock,
+            wildcardSubBlock = wildcardSubBlock,
+        )
+        snapshot = next
+        ruleCountsFlow.value = next.counts
+        ruleCountFlow.value = next.counts.total
+        if (markLoadedFromStorage) {
+            loadedFromStorageFlow.value = true
+        }
     }
 
-    fun replaceSubscriptionRules(blockDomains: List<String>, allowDomains: List<String>, version: String?) {
-        val nextExactBlock = HashSet<String>()
-        val nextWildBlock = HashSet<String>()
-        blockDomains.forEach { addNormalized(it, nextExactBlock, nextWildBlock) }
-        allowDomains.forEach { addNormalized(it, exactWhitelist, wildcardWhitelist) }
+    /**
+     * Updates only user lists while preserving currently loaded subscription buckets atomically.
+     */
+    fun replaceUserLists(blacklist: List<String>, whitelist: List<String>) {
+        val cur = snapshot
+        val exactUserAllow = HashSet<String>()
+        val wildcardUserAllow = HashSet<String>()
+        val exactUserBlock = HashSet<String>()
+        val wildcardUserBlock = HashSet<String>()
 
-        exactSubscription.clear()
-        wildcardSubscription.clear()
-        exactSubscription.addAll(nextExactBlock)
-        wildcardSubscription.addAll(nextWildBlock)
-        versionFlow.value = version
-        recomputeCount()
+        whitelist.forEach { addNormalized(it, exactUserAllow, wildcardUserAllow) }
+        blacklist.forEach { addNormalized(it, exactUserBlock, wildcardUserBlock) }
+
+        val next = RuleSnapshot(
+            exactUserAllow = exactUserAllow,
+            wildcardUserAllow = wildcardUserAllow,
+            exactUserBlock = exactUserBlock,
+            wildcardUserBlock = wildcardUserBlock,
+            exactSubAllow = cur.exactSubAllow,
+            wildcardSubAllow = cur.wildcardSubAllow,
+            exactSubBlock = cur.exactSubBlock,
+            wildcardSubBlock = cur.wildcardSubBlock,
+        )
+        snapshot = next
+        ruleCountsFlow.value = next.counts
+        ruleCountFlow.value = next.counts.total
     }
 
     fun evaluate(rawDomain: String): RuleMatchDecision {
         val domain = rawDomain.trim().trimEnd('.').lowercase()
         if (domain.isEmpty()) return RuleMatchDecision(false, null, "upstream")
 
-        findMatchingRule(domain, exactWhitelist, wildcardWhitelist)?.let {
-            return RuleMatchDecision(blocked = false, matchedRule = it, source = "whitelist")
+        val snap = snapshot
+        findMatchingRule(domain, snap.exactUserAllow, snap.wildcardUserAllow)?.let {
+            return RuleMatchDecision(blocked = false, matchedRule = it, source = "user_whitelist")
         }
-        findMatchingRule(domain, exactBlacklist, wildcardBlacklist)?.let {
-            return RuleMatchDecision(blocked = true, matchedRule = it, source = "blacklist")
+        findMatchingRule(domain, snap.exactUserBlock, snap.wildcardUserBlock)?.let {
+            return RuleMatchDecision(blocked = true, matchedRule = it, source = "user_blacklist")
         }
-        findMatchingRule(domain, exactSubscription, wildcardSubscription)?.let {
-            return RuleMatchDecision(blocked = true, matchedRule = it, source = "subscription")
+        findMatchingRule(domain, snap.exactSubAllow, snap.wildcardSubAllow)?.let {
+            return RuleMatchDecision(blocked = false, matchedRule = it, source = "subscription_whitelist")
+        }
+        findMatchingRule(domain, snap.exactSubBlock, snap.wildcardSubBlock)?.let {
+            return RuleMatchDecision(blocked = true, matchedRule = it, source = "subscription_blacklist")
         }
         return RuleMatchDecision(blocked = false, matchedRule = null, source = "upstream")
     }
 
-    fun detectConflicts(): List<RuleConflict> {
-        val conflicts = mutableListOf<RuleConflict>()
-        val allWhite = exactWhitelist + wildcardWhitelist.map { "*.$it" }
-        val allBlock = exactBlacklist + wildcardBlacklist.map { "*.$it" } +
-            exactSubscription + wildcardSubscription.map { "*.$it" }
-        for (white in allWhite) {
-            val whiteClean = white.removePrefix("*.")
-            for (block in allBlock) {
-                val blockClean = block.removePrefix("*.")
-                if (whiteClean == blockClean || whiteClean.endsWith(".$blockClean") || blockClean.endsWith(".$whiteClean")) {
-                    conflicts.add(RuleConflict(domain = whiteClean, whitelistRule = white, blacklistRule = block))
+    /**
+     * Detects conflicts between allow and block rules using O(N * depth) lookups
+     * so large AdGuard/OISD lists do not stall the device.
+     */
+    fun detectConflicts(maxResults: Int = 50): List<RuleConflict> {
+        val snap = snapshot
+        val conflicts = ArrayList<RuleConflict>()
+        val seen = HashSet<String>()
+
+        fun checkAllowAgainstBlock(
+            allowExact: Set<String>,
+            allowWild: Set<String>,
+            blockExact: Set<String>,
+            blockWild: Set<String>,
+            pairLabel: String,
+        ) {
+            val allowEntries = allowExact.asSequence().map { it to it } +
+                allowWild.asSequence().map { it to "*.$it" }
+            for ((domain, allowRule) in allowEntries) {
+                if (conflicts.size >= maxResults) return
+                val matchedBlock = findMatchingRule(domain, blockExact, blockWild) ?: continue
+                val key = "$allowRule|$matchedBlock|$pairLabel"
+                if (seen.add(key)) {
+                    conflicts.add(
+                        RuleConflict(
+                            domain = domain,
+                            whitelistRule = allowRule,
+                            blacklistRule = matchedBlock,
+                            sourcePair = pairLabel,
+                        ),
+                    )
                 }
             }
         }
-        return conflicts.distinctBy { "${it.whitelistRule}|${it.blacklistRule}" }
+
+        checkAllowAgainstBlock(
+            snap.exactUserAllow,
+            snap.wildcardUserAllow,
+            snap.exactUserBlock,
+            snap.wildcardUserBlock,
+            "用户白名单 vs 用户黑名单",
+        )
+        checkAllowAgainstBlock(
+            snap.exactUserAllow,
+            snap.wildcardUserAllow,
+            snap.exactSubBlock,
+            snap.wildcardSubBlock,
+            "用户白名单 vs 订阅黑名单",
+        )
+        checkAllowAgainstBlock(
+            snap.exactSubAllow,
+            snap.wildcardSubAllow,
+            snap.exactUserBlock,
+            snap.wildcardUserBlock,
+            "订阅白名单 vs 用户黑名单",
+        )
+        return conflicts
     }
 
     private fun addNormalized(raw: String, exactSet: MutableSet<String>, wildcardSet: MutableSet<String>) {
-        val trimmed = raw.trim().lowercase()
-            .removePrefix("||")
-            .substringBefore("^")
-            .substringBefore("$")
-            .trimEnd('.')
+        val trimmed = raw.trim().lowercase().trimEnd('.')
         if (trimmed.isEmpty()) return
         if (trimmed.startsWith("*.")) {
             val base = trimmed.removePrefix("*.")
@@ -148,15 +267,18 @@ class RuleRepository {
         return null
     }
 
-    private fun recomputeCount() {
-        ruleCountFlow.value =
-            exactWhitelist.size + wildcardWhitelist.size +
-                exactBlacklist.size + wildcardBlacklist.size +
-                exactSubscription.size + wildcardSubscription.size
-    }
-
     companion object {
         private val DOMAIN_REGEX = Regex("^(?!-)[a-z0-9-]{1,63}(?<!-)(\\.(?!-)[a-z0-9-]{1,63}(?<!-))+$")
+
+        fun normalizeUserDomain(raw: String): String? {
+            val trimmed = raw.trim().lowercase().trimEnd('.')
+            return if (trimmed.startsWith("*.")) {
+                val base = trimmed.removePrefix("*.")
+                if (isValidDomain(base)) "*.$base" else null
+            } else {
+                if (isValidDomain(trimmed)) trimmed else null
+            }
+        }
 
         fun isValidDomain(domain: String): Boolean =
             domain.length in 3..253 && DOMAIN_REGEX.matches(domain)

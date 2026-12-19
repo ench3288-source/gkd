@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">全能广告拦截器</string>
+    <string name="accessibility_service_description">仅在您明确授权的应用列表和已启用规则范围内，辅助识别开屏广告关闭按钮。默认采用手动确认模式，不会未经授权自动点击，也不会收集或上传界面隐私数据。无法保证拦截所有应用的开屏广告。</string>
+</resources>

@@ -57,6 +57,17 @@ jobs:
         with:
           gradle-version: '8.10.2'
 
+      - name: Run Unit Tests
+        run: gradle -p AdBlocker :app:testDebugUnitTest --no-daemon --stacktrace
+
+      - name: Upload Unit Test Reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: AdBlocker-unit-test-reports
+          path: AdBlocker/app/build/reports/tests/testDebugUnitTest/
+          if-no-files-found: ignore
+
       - name: Decode Release keystore (if configured)
         id: keystore
         if: ${{ github.event_name == 'workflow_dispatch' && (inputs.build_type == 'release' || inputs.build_type == 'both') }}
