@@ -1,0 +1,5 @@
+{
+  "name": "全能广告拦截器",
+  "description": "无需 Root、无需刷机、无需修改 Android 系统的广告过滤应用第一阶段产品框架，包含首页总览、网络过滤、开屏广告、规则中心、拦截日志与设置模块。",
+  "requestFramePermissions": []
+}
