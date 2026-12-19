@@ -10,7 +10,7 @@ import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
-import li.gkd.app.META
+import li.gkd.app.app
 import li.gkd.app.notif.AppNotificationChannel
 
 /**
@@ -218,8 +218,8 @@ class SplashAdAccessibilityService : AccessibilityService() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
 
-        val notification = NotificationCompat.Builder(this, AppNotificationChannel.Default.id)
-            .setSmallIcon(META.notificationSmallIconResId)
+        val notification = NotificationCompat.Builder(this, AppNotificationChannel.Service.id)
+            .setSmallIcon(app.notificationSmallIcon)
             .setContentTitle("检测到开屏广告（$pkg）")
             .setContentText("规则：${match.rule.name} · ${match.reason}")
             .setPriority(NotificationCompat.PRIORITY_HIGH)

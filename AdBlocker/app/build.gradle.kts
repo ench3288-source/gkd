@@ -81,7 +81,12 @@ android {
     }
 }
 
-tasks.named("preBuild") {
+tasks.matching { task ->
+    task.name == "preBuild" ||
+        task.name.startsWith("ksp") ||
+        task.name.contains("Kotlin") ||
+        task.name.contains("Lint")
+}.configureEach {
     dependsOn(syncAdBlockerSources)
 }
 

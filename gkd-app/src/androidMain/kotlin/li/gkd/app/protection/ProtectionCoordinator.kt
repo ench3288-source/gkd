@@ -15,7 +15,7 @@ import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
-import li.gkd.app.META
+import li.gkd.app.app
 import li.gkd.app.MainActivity
 import li.gkd.app.dns.AdBlockVpnService
 import li.gkd.app.notif.AppNotificationChannel
@@ -165,8 +165,8 @@ class ProtectionCoordinator(private val context: Context) {
             if (!snap.networkOnline) append(" · 离线等待恢复")
             else if (snap.lastAlert != null) append(" · ${snap.lastAlert}")
         }
-        val notif = NotificationCompat.Builder(context, AppNotificationChannel.Default.id)
-            .setSmallIcon(META.notificationSmallIconResId)
+        val notif = NotificationCompat.Builder(context, AppNotificationChannel.Service.id)
+            .setSmallIcon(app.notificationSmallIcon)
             .setContentTitle("全能广告拦截器运行中")
             .setContentText(statusText)
             .setOngoing(true)
