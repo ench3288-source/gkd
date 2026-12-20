@@ -20,6 +20,13 @@ on:
       - 'AdBlocker/**'
       - '.github/workflows/build-adblocker.yml'
 
+permissions:
+  contents: read
+
+concurrency:
+  group: build-adblocker-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build-adblocker-apk:
     name: Build AdBlocker Android APK
@@ -44,12 +51,16 @@ jobs:
             exit 1
           fi
           echo "sdk.dir=$SDK_ROOT" > AdBlocker/local.properties
-          SDKMANAGER="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
-          if [ -x "$SDKMANAGER" ]; then
-            yes | "$SDKMANAGER" --licenses > /dev/null || true
-            "$SDKMANAGER" "platforms;android-35" "build-tools;35.0.0"
+          if [ -d "$SDK_ROOT/platforms/android-35" ] && [ -d "$SDK_ROOT/build-tools/35.0.0" ]; then
+            echo "Android SDK Platform 35 and build-tools 35.0.0 already installed."
           else
-            echo "sdkmanager not found at $SDKMANAGER; using preinstalled runner SDK"
+            SDKMANAGER="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+            if [ -x "$SDKMANAGER" ]; then
+              yes | "$SDKMANAGER" --licenses > /dev/null || true
+              "$SDKMANAGER" "platforms;android-35" "build-tools;35.0.0"
+            else
+              echo "sdkmanager not found at $SDKMANAGER; relying on preinstalled runner SDK"
+            fi
           fi
 
       - name: Set up Gradle 8.10.2
